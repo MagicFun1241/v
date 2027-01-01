@@ -2242,6 +2242,59 @@ fn (mut g FlatGen) gen_scalar_array_elem_store(node flat.Node, arr_type types.Ar
 	return true
 }
 
+// gen_composite_array_elem_store keeps the checked store's evaluation order while
+// avoiding a byte-copy helper on the successful assignment of a non-scalar
+// element, the way gen_scalar_array_elem_store does for a scalar one: the value
+// is assigned through the typed data pointer, and array__set stays as the
+// out-of-range case, so the panic is unchanged. The base, the index and the
+// value are resolved first and the data pointer is read by the store itself,
+// so a value expression that grows the array still lands in the new buffer.
+// Fixed-size array elements cannot be assigned in C. Checked-unsafe mode checks
+// the destination inside array__set, and an unsafe block already stores through
+// the data pointer (except for strings); these keep their paths.
+fn (mut g FlatGen) gen_composite_array_elem_store(node flat.Node, arr_type types.Array, base_id flat.NodeId, idx_id flat.NodeId, c_elem string, is_ptr bool) bool {
+	if node.op != .assign || array_elem_can_use_scalar_store(arr_type.elem_type) {
+		return false
+	}
+	if g.checked_unsafe || g.array_assign_base_is_shared_value_selector(base_id) {
+		return false
+	}
+	if g.direct_array_access || g.unsafe_depth > 0 {
+		return false
+	}
+	if _ := array_fixed_type(arr_type.elem_type) {
+		return false
+	}
+	checked := 'no_bounds_checking' !in g.compile_defines
+	tmp := g.tmp_count
+	g.tmp_count++
+	// Use the public alias here, for the same reason the bounds-checked store
+	// does: a source local named `array` hides the lowercase C typedef.
+	g.write('{ Array* _a${tmp} = ')
+	if is_ptr {
+		g.gen_expr(base_id)
+	} else {
+		g.write('&')
+		g.gen_expr(base_id)
+	}
+	g.write('; i64 _i${tmp} = ')
+	g.gen_array_index_operand(idx_id)
+	// The semicolon is written before the optional bounds check, so that an
+	// unchecked store never joins the value and the store in one declaration.
+	g.write('; ${c_elem} _v${tmp} = ')
+	g.gen_expr_with_expected_type(g.a.child(&node, 1), arr_type.elem_type)
+	g.write('; ')
+	if checked {
+		g.write('if (_i${tmp} >= 0 && _i${tmp} < _a${tmp}->len) { ')
+	}
+	g.write('*((${c_elem}*)_a${tmp}->data + (_i${tmp})) = _v${tmp}; ')
+	if checked {
+		g.write('} else { array__set(_a${tmp}, _i${tmp}, &_v${tmp}); } ')
+	}
+	g.writeln('}')
+	return true
+}
+
 // Share the fast path across append sites. Block-local temporaries evaluate
 // the destination and value once, in order, before inspecting the buffer.
 // Since len and cap are signed native ints, len < cap also rules out overflow.
@@ -2541,6 +2594,10 @@ fn (mut g FlatGen) gen_index_assign(node flat.Node) {
 				}
 			}
 			if g.gen_scalar_array_elem_store(node, arr_type, base_id, g.a.child(&lhs, 1),
+				c_elem, base_type is types.Pointer) {
+				return
+			}
+			if g.gen_composite_array_elem_store(node, arr_type, base_id, g.a.child(&lhs, 1),
 				c_elem, base_type is types.Pointer) {
 				return
 			}

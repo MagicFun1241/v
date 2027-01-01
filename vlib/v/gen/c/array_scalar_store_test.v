@@ -220,8 +220,9 @@ fn test_checked_scalar_store_has_a_typed_success_path() {
 	assert helper.contains('i64 __internal_symbol_scalar_store_index_'), helper
 	assert helper.contains('else { array__set('), helper
 	assert !store.contains('&(i64[]){'), store
-	// Composite lowering keeps its established helper.
-	assert scalar_array_body(generated, 'checked_string').contains('array__set(')
+	// A string element takes the typed store too, checked in
+	// array_composite_store_test.v.
+	assert !scalar_array_body(generated, 'checked_string').contains('&(string[]){'), generated
 	// A compound assignment on a scalar element updates it in place instead of
 	// copying the value through array__set().
 	for name in ['checked_compound', 'checked_compound_sub', 'checked_compound_mul',
